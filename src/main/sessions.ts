@@ -15,6 +15,14 @@ export type SessionStatus = 'idle' | 'working' | 'waiting' | 'done';
 /** What a session at work is busy with, as far as its last tool tells. none: thinking, or not known. */
 export type Activity = 'none' | 'reading' | 'editing' | 'running' | 'web' | 'agent' | 'tool';
 
+/** A subagent a session has at work: a helper it started inside itself (the Agent tool). */
+export interface Helper {
+  /** Claude Code's id for it, unique within its session. */
+  id: string;
+  /** Date.now() when the pet first heard of it. */
+  since: number;
+}
+
 export interface Session {
   id: string;
   /**
@@ -44,6 +52,10 @@ export interface Session {
   summary: string;
   /** Date.now() of the last report from it. */
   heardAt: number;
+  /** Its subagents that are at work now, oldest first. */
+  helpers: Helper[];
+  /** Reports of subagents finishing arrive for this session; without them its helpers are only known to be gone when its turn ends. */
+  hearsHelperStops: boolean;
 }
 
 export type SessionChange =
@@ -87,6 +99,8 @@ const MAX_SUMMARY = 200;
 const APP_ID = /^local_[A-Za-z0-9-]{1,64}$/;
 /** Most sessions the pet keeps track of; a flood of made-up ids cannot grow the list without end. */
 const MAX_SESSIONS = 50;
+/** Most subagents kept per session, and how long one may stay without the session being heard from. */
+const MAX_HELPERS = 20;
 
 /** Notification types that mean Claude cannot go on without the user. */
 const ASKING = new Set(['permission_prompt', 'elicitation_dialog', 'elicitation_url_dialog', 'agent_needs_input']);
@@ -167,12 +181,14 @@ export function statusWord(session: Session, text: ClaudeText): string {
 
 /**
  * One session as a menu row: "●  SFNEX · working · 3m".
- * @param now Date.now() to add how long it has been in its status, or null to leave that out
+ * @param now   Date.now() to add how long it has been in its status, or null to leave that out
+ * @param child the session was started by the one in the row above
  */
-export function sessionRow(session: Session, text: ClaudeText, now: number | null): string {
+export function sessionRow(session: Session, text: ClaudeText, now: number | null, child = false): string {
   const mark = session.status === 'done' ? (session.failed ? '✗' : '✓') : { working: '●', waiting: '!', idle: '○' }[session.status];
   const age = now === null ? '' : ` · ${formatAge(now - session.since)}`;
-  return `${mark}  ${session.label} · ${statusWord(session, text)}${age}`;
+  // A session that another one started is listed under it, set in.
+  return `${child ? '      ↳ ' : ''}${mark}  ${session.label} · ${statusWord(session, text)}${age}`;
 }
 
 export class SessionStore {
@@ -227,6 +243,8 @@ export class SessionStore {
       hearsToolStarts: false,
       summary: '',
       heardAt: now,
+      helpers: [],
+      hearsHelperStops: false,
     };
     this.sessions.set(id, session);
     session.heardAt = now;
@@ -239,6 +257,16 @@ export class SessionStore {
     }
     const appId = r['app_session_id'];
     if (typeof appId === 'string' && APP_ID.test(appId)) session.appId = appId;
+
+    // A report from inside a subagent carries the subagent's id: that is also how one that was
+    // already at work when the pet started, or whose start was not reported, shows up.
+    const helper = r['agent_id'];
+    const helperId = typeof helper === 'string' && helper !== '' && helper.length <= MAX_ID ? helper : '';
+    const addHelper = (): void => {
+      if (helperId === '' || session.helpers.some((known) => known.id === helperId)) return;
+      session.helpers.push({ id: helperId, since: now });
+      if (session.helpers.length > MAX_HELPERS) session.helpers.shift();
+    };
 
     const set = (status: SessionStatus): boolean => {
       if (session.status === status) return false;
@@ -254,13 +282,25 @@ export class SessionStore {
         session.activity = 'none';
         return set('working') ? { kind: 'working', session } : null;
 
+      case 'SubagentStart':
+        addHelper();
+        return set('working') ? { kind: 'working', session } : null;
+
+      case 'SubagentStop':
+        // Not a change of status: a subagent in the background can finish after its session's turn.
+        session.hearsHelperStops = true;
+        session.helpers = session.helpers.filter((known) => known.id !== helperId);
+        return null;
+
       case 'PreToolUse':
+        addHelper();
         session.hearsToolStarts = true;
         session.activity = activityOf(r['tool_name']);
         return set('working') ? { kind: 'working', session } : null;
 
       case 'PostToolUse':
       case 'PostToolUseFailure':
+        addHelper();
         // Where only finished tools are reported, the last one is the best guess at what goes on.
         session.activity = session.hearsToolStarts ? 'none' : activityOf(r['tool_name']);
         // A tool that ran also means a permission prompt was answered.
@@ -286,6 +326,13 @@ export class SessionStore {
         session.failed = failed;
         session.activity = 'none';
         session.summary = failed ? '' : summaryLine(r['last_assistant_message']);
+        // The turn is over: what is still at work runs in the background. The report says how many
+        // those are; where it does not, or no subagent's end is ever reported, none are assumed.
+        {
+          const running = r['background_agents'];
+          const keep = typeof running === 'number' && running >= 0 ? Math.floor(running) : session.hearsHelperStops ? session.helpers.length : 0;
+          session.helpers = keep === 0 ? [] : session.helpers.slice(-Math.min(keep, session.helpers.length));
+        }
         return changed ? { kind: failed ? 'failed' : 'done', session } : null;
       }
 

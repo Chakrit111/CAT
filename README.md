@@ -153,6 +153,16 @@ Claude Code sessions on this machine are doing:
   it a small picture of what the session is doing: 📖 reading, ✏️ editing, ⚙️ running a command,
   🌐 the web, 🤖 a subagent, 🔧 another tool. A pet whose
   `run` is a wheel shows the mice but does not catch them; with `"hunt": false` there are none.
+- **Small mice.** A big mouse is a session; the small ones walking behind it, the same way it
+  went, are what that session has set to work. One for each of its subagents (the Agent tool),
+  from the subagent's start until it finishes. And one for each session it started in the Claude
+  desktop app, the ones the app's own list shows set in under it: such a session has no big
+  mouse of its own, and an amber dot over its small one means it waits for you. The big mouse
+  stays for as long as anything behind it is at work, also after its own turn is over; then the
+  cat comes for it. A parent the pet has not heard from itself (it sat idle since the pet opened)
+  still gets its big mouse, named from the app's list. Up to 24 small mice are drawn behind one
+  big one; how many more there are is written after its name ("+5"). In the menus a started
+  session is listed under its parent, set in.
 - **Session mice** in the menus picks how much of this is on screen: every name, a name only on
   the mice that wait for you, or no mice at all (the bubbles stay). The choice is kept between runs.
 - **Menu.** The right-click menu (and the tray or menu-bar menu) lists every session with its
@@ -176,7 +186,9 @@ The hook is an observer: it runs in the background (`async`), prints nothing, al
 gives up at once when the pet is not running. It passes on these things of each report: the
 session's id and name, the event name, the working directory, the notification type, the name of
 the tool in use (for the picture on the mouse; never what the tool was given or returned), the
-Claude desktop app's own id for the session (for opening it from the menu) and the first 600
+id of the subagent a report comes from and how many subagents are still at work when a turn ends
+(for the small mice), the Claude desktop app's own id for the session (for opening it from the
+menu) and the first 600
 characters of Claude's final answer (for the bubble's second line; `tuning.claude.summaryMax: 0`
 stops the pet showing it). The name comes from the report or, when the report has none, from the
 title record the app keeps in the session's transcript; nothing else of the transcript is used.
@@ -186,7 +198,15 @@ machine; `tuning.claude.port` changes the port (then install with `--port <n>`).
 
 The picture on a mouse shows the tool that is running when the hook is registered for
 `PreToolUse`; `install` from before that was added registered only finished tools, and then the
-picture is the last tool that ran. Run `npm run claude-hooks -- install` again to add it.
+picture is the last tool that ran. Small mice for subagents come and go exactly with
+`SubagentStart` and `SubagentStop`; without those a subagent's mouse appears with the first tool
+it uses and stays until its session's turn ends. Run `npm run claude-hooks -- install` again to
+add what a newer version listens for.
+
+Which session started which is not in any report. The pet reads it from the Claude desktop app's
+own records (`claude-code-sessions/.../local_<id>.json` in the app's data folder:
+`spawnedFrom.sessionId`, and the `title` of a parent, looked at every 5 s for the sessions the
+pet knows) and takes nothing else from them.
 
 The words are the pack's: the `claude` section of pet.json sets the bubbles (`done`, `failed`,
 `permission`, `waiting`, `reminder`, with `{project}` for the session's name and, in `reminder`,
@@ -340,6 +360,7 @@ src/main/whisper-worker.ts  Whisper, in a utility process
 src/main/sessions.ts        Claude Code sessions: what each one is doing (pure)
 src/main/session-server.ts  the local port the hooks report to
 src/main/claude.ts          bubble, a mouse per session and the menu rows
+src/main/app-links.ts       which session of the Claude app started which (reads the app's records)
 src/main/login-mac.ts       "Open at login" on macOS for a pet run from this folder (LaunchAgent)
 src/main/config.ts          the engine's default tuning
 src/main/pack.ts            loads and checks a pet pack (dist/pet/pet.json)
@@ -383,6 +404,8 @@ tick loop.
 - Linux has no tray icon and no `npm run shortcut`; quit the pet from its own right-click menu.
   On macOS the menu-bar picture is taken from the PNG inside `icon.ico` (what
   `scripts/make_icon.py` writes); an `.ico` without one gives no menu-bar icon.
+- The small mice of started sessions rest on how the Claude desktop app files its sessions, which
+  is the app's own business and may change; then every session is a big mouse again.
 - Opening a session from the menu uses the link the Claude desktop app has for "continue this
   session" (`claude://code/continue?session=...`) and the id the app gives its sessions' hooks.
   Both are the app's own business and may change; then the click does nothing.
