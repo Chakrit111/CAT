@@ -345,6 +345,9 @@ function createPet(pack: PetPack): void {
         pet,
         play,
         onChange: () => tray?.setContextMenu(trayMenu()),
+        // Development: PET_CLAUDE_APP_DIR points at a stand-in for the app's folder of session records.
+        appSessionsDir:
+          (!app.isPackaged && process.env['PET_CLAUDE_APP_DIR']) || path.join(app.getPath('appData'), 'Claude', 'claude-code-sessions'),
         // The link the Claude app itself uses for "continue this session". The id was checked to be
         // of the app's own shape (sessions.ts), so nothing else can ride along in the link.
         openInApp: (appId) => {

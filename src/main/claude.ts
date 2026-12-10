@@ -1,7 +1,8 @@
 import { BrowserWindow, type MenuItemConstructorOptions, type Rectangle } from 'electron';
 import type { Server } from 'node:http';
 import path from 'node:path';
-import { IPC, type BubbleMessage, type BubbleTone, type FieldMessage, type MouseActivity } from '../shared/types';
+import { IPC, type BubbleMessage, type BubbleTone, type FieldKid, type FieldMessage, type MouseActivity } from '../shared/types';
+import { AppLinks } from './app-links';
 import type { PetPack } from './pack';
 import type { Pet } from './pet';
 import { Prey } from './prey';
@@ -20,6 +21,19 @@ const PRUNE_EVERY_MS = 60_000;
 const BUBBLE_TURN_MS = 3_000;
 /** Two mice's stretches of floor keep this far apart. */
 const LANE_GAP = 8;
+/** A small mouse (a subagent, or a session started by the big mouse's session) is this much of a big one. */
+const KID_SCALE = 0.58;
+/** The first small mouse walks this far behind the big one, in big-mouse widths; each next one that much of its own width further. */
+const KID_FIRST = 0.8;
+const KID_STEP = 1;
+/** Small mice shown behind one big mouse at most; how many more there are is written after its name. */
+const MAX_KIDS = 24;
+/** A new session's mouse waits this long at most for word on whether another session started it. */
+const LINK_WAIT_MS = 2_500;
+/** A subagent nothing was heard of for this long has finished without saying so. */
+const HELPER_MAX_MS = 2 * 60 * 60_000;
+/** Which session started which is read from the Claude app's records this often. */
+const LINKS_EVERY_MS = 5_000;
 
 /**
  * What the user picked for the mice (the menu's "Session mice"). names: every mouse has its
@@ -36,6 +50,8 @@ export interface ClaudeHost {
   onChange(): void;
   /** Show this session in the Claude desktop app. `appId` is the app's own id for it. */
   openInApp(appId: string): void;
+  /** The Claude desktop app's folder of session records (see app-links.ts). */
+  appSessionsDir: string;
 }
 
 /** Where the pet is this tick. */
@@ -71,6 +87,10 @@ interface Mouse {
   hunted: boolean;
   /** Which stretch of the floor is its own, counted from the left. */
   lane: number;
+  /** The small mice behind it: the session's subagents first, then the sessions it started. */
+  kids: Array<{ waiting: boolean }>;
+  /** Where it has been, newest first (its left edge, screen px): the small mice walk the same way. */
+  trail: number[];
 }
 
 /**
@@ -141,6 +161,15 @@ export class ClaudeSessions {
   private readonly mice = new Map<string, Mouse>();
   /** The mice the floor was last shared out between. */
   private laneKey = '';
+  private readonly links: AppLinks;
+  private readonly linksTimer: NodeJS.Timeout;
+  /** Session id -> the Claude app's id of the session that started it. */
+  private startedBy = new Map<string, string>();
+  /** Sessions whose records are being read right now, and how many sessions the records were last read for. */
+  private readingLinks = false;
+  private linkedCount = -1;
+  /** performance.now() when a session's mouse was first wanted, by session id. */
+  private readonly wantedAt = new Map<string, number>();
   /** Session mice exist only for pets that have a mouse at all; only a hunter catches them. */
   private readonly useMice: boolean;
   private readonly canCatch: boolean;
@@ -184,6 +213,10 @@ export class ClaudeSessions {
       for (const change of this.store.prune(Date.now(), config.claude.forgetMs)) this.changed(change);
     }, PRUNE_EVERY_MS);
     this.pruneTimer.unref();
+
+    this.links = new AppLinks(host.appSessionsDir);
+    this.linksTimer = setInterval(() => void this.readLinks(), LINKS_EVERY_MS);
+    this.linksTimer.unref();
   }
 
   /** True for a session's mouse: the strip draws it, not the hunt game's mouse window. */
@@ -215,14 +248,22 @@ export class ClaudeSessions {
     if (sessions.length === 0) return [{ label: 'No Claude sessions', enabled: false }, { type: 'separator' }];
     const now = Date.now();
     const text = this.host.pack.claudeText;
+    const row = (session: Session, child: boolean): MenuItemConstructorOptions => ({
+      label: sessionRow(session, text, withAge ? now : null, child),
+      click: () => (session.appId !== '' ? this.host.openInApp(session.appId) : this.repeat(session)),
+    });
+    // A session that another one started comes right under that one. A parent the pet has not
+    // heard from itself (it was idle since the pet opened) still gets a row, to open it by.
+    const family = this.families(sessions);
     return [
       { label: 'Claude sessions', enabled: false },
-      ...sessions.map((session): MenuItemConstructorOptions => {
-        return {
-          label: sessionRow(session, text, withAge ? now : null),
-          click: () => (session.appId !== '' ? this.host.openInApp(session.appId) : this.repeat(session)),
-        };
-      }),
+      ...sessions
+        .filter((session) => !family.isChild(session))
+        .flatMap((session) => [row(session, false), ...family.childrenOf(session.id).map((child) => row(child, true))]),
+      ...family.strangers.flatMap((appId): MenuItemConstructorOptions[] => [
+        { label: `○  ${this.links.titleOf(appId) || 'Claude'}`, click: () => this.host.openInApp(appId) },
+        ...family.childrenOf(`app:${appId}`).map((child) => row(child, true)),
+      ]),
       { type: 'separator' },
     ];
   }
@@ -251,6 +292,7 @@ export class ClaudeSessions {
 
   dispose(): void {
     clearInterval(this.pruneTimer);
+    clearInterval(this.linksTimer);
     this.server.close();
     if (!this.bubbleWin.isDestroyed()) this.bubbleWin.destroy();
     if (!this.fieldWin.isDestroyed()) this.fieldWin.destroy();
@@ -405,13 +447,42 @@ export class ClaudeSessions {
     const { hunt, claude, size } = pack.config;
     const penMargin = Math.max(0, (size - hunt.mouseSize) / 2);
 
-    // Sessions at work get a mouse; a mouse whose session stopped gets its fate.
+    // Sessions at work get a mouse; a mouse whose session stopped gets its fate. A session that
+    // another one started has no mouse of its own: it is a small one behind that session's mouse,
+    // which stays for as long as anything of the family is at work.
     const now = Date.now();
-    for (const session of this.store.list()) {
-      const atWork = session.status === 'working' || session.status === 'waiting';
-      let mouse = this.mice.get(session.id);
+    const clock = performance.now();
+    const sessions = this.store.list();
+    if (sessions.length !== this.linkedCount) void this.readLinks(); // a session came or went
+    const family = this.families(sessions);
+    const busy = (session: Session): boolean => session.status === 'working' || session.status === 'waiting';
+    const cut = (name: string): string => (name.length > claude.labelMax ? `${name.slice(0, claude.labelMax - 1)}…` : name);
+
+    // What a big mouse stands for: a session by itself or with what it started, or a parent the
+    // pet has not heard from itself, known only through the sessions it started.
+    const roots: Array<{ key: string; session: Session | null; label: string; children: Session[] }> = [
+      ...sessions
+        .filter((session) => !family.isChild(session))
+        .map((session) => ({ key: session.id, session, label: session.label, children: family.childrenOf(session.id).filter(busy) })),
+      ...family.strangers.map((appId) => ({
+        key: `app:${appId}`,
+        session: null,
+        label: this.links.titleOf(appId) || 'Claude',
+        children: family.childrenOf(`app:${appId}`).filter(busy),
+      })),
+    ];
+    for (const { key, session, label, children } of roots) {
+      const helpers = session ? session.helpers.filter((helper) => now - helper.since < HELPER_MAX_MS) : [];
+      const own = session !== null && busy(session);
+      const atWork = own || children.length > 0 || helpers.length > 0;
+      let mouse = this.mice.get(key);
       if (atWork && this.miceMode !== 'hidden') {
         if (!mouse) {
+          // A session of the Claude app may turn out to be one that another session started: its
+          // record is read first, so it does not walk in as a big mouse only to leave again.
+          const since = this.wantedAt.get(key) ?? clock;
+          this.wantedAt.set(key, since);
+          if (session && session.appId !== '' && !this.links.looked(session.appId) && clock - since < LINK_WAIT_MS) continue;
           mouse = {
             // Penned: it keeps clear of the edges by as much as the pet's own half-width, so a pounce can reach it.
             prey: new Prey(hunt, area, catCenterX, Math.random, {
@@ -426,32 +497,43 @@ export class ClaudeSessions {
             fate: 'stay',
             hunted: false,
             lane: 0,
+            kids: [],
+            trail: [],
           };
-          this.mice.set(session.id, mouse);
+          this.mice.set(key, mouse);
         } else if (!mouse.hunted && mouse.fate !== 'stay') {
           // Back at work before the cat got to it, or before it reached the edge.
           mouse.fate = 'stay';
           mouse.prey.lure();
         }
-        mouse.waiting = session.status === 'waiting' && mouse.fate === 'stay' && !mouse.hunted;
+        mouse.waiting = session?.status === 'waiting' && mouse.fate === 'stay' && !mouse.hunted;
         mouse.prey.frozen = mouse.waiting;
+        const kids = [...helpers.map(() => ({ waiting: false })), ...children.map((child) => ({ waiting: child.status === 'waiting' }))];
+        mouse.kids = kids.slice(0, MAX_KIDS);
         // Every tick: the session's name can arrive, or change, while its mouse is out.
         const named = this.miceMode === 'names' || mouse.waiting;
-        mouse.label = !named ? '' : session.label.length > claude.labelMax ? `${session.label.slice(0, claude.labelMax - 1)}…` : session.label;
-        mouse.note = named ? formatAge(now - session.turnSince, true) : '';
-        mouse.activity = named && session.status === 'working' ? session.activity : 'none';
+        mouse.label = !named ? '' : kids.length > MAX_KIDS ? `${cut(label)} +${kids.length - MAX_KIDS}` : cut(label);
+        mouse.note = named && own && session ? formatAge(now - session.turnSince, true) : '';
+        mouse.activity = named && session?.status === 'working' ? session.activity : 'none';
       } else if (mouse && mouse.fate === 'stay') {
-        // Its turn is over, or the user wants no mice.
-        this.release(mouse, !atWork && session.status === 'done' && !session.failed && this.canCatch ? 'catch' : 'leave');
+        // Its turn is over and nothing of its family is at work, or the user wants no mice.
+        mouse.kids = [];
+        this.release(mouse, !atWork && session?.status === 'done' && !session.failed && this.canCatch ? 'catch' : 'leave');
       }
     }
+    // Closed while at work, or it turned out to be another session's child.
+    const rootKeys = new Set(roots.map((root) => root.key));
     for (const [id, mouse] of this.mice) {
-      if (mouse.fate === 'stay' && !this.store.has(id)) this.release(mouse, 'leave'); // closed while at work
+      if (mouse.fate !== 'stay' || rootKeys.has(id)) continue;
+      mouse.kids = [];
+      this.release(mouse, 'leave');
     }
+    for (const key of this.wantedAt.keys()) if (!rootKeys.has(key)) this.wantedAt.delete(key);
 
     this.shareFloor(area, penMargin);
 
     for (const [id, mouse] of this.mice) {
+      this.remember(mouse);
       if (mouse.hunted) {
         // The pet moves the mouse it is after; once it lets go, the mouse was caught or got away.
         if (pet.prey !== mouse.prey) this.mice.delete(id);
@@ -480,6 +562,7 @@ export class ClaudeSessions {
     }
     const msg: FieldMessage = {
       size: hunt.mouseSize,
+      kidSize: Math.round(hunt.mouseSize * KID_SCALE),
       labelHeight: LABEL_ROOM,
       mice: [...this.mice.values()].map((mouse) => ({
         x: Math.round((mouse.prey.x - area.x) * 2) / 2,
@@ -489,6 +572,7 @@ export class ClaudeSessions {
         note: mouse.note,
         activity: mouse.activity,
         waiting: mouse.waiting,
+        kids: this.kidsBehind(mouse, area.x),
         lane: mouse.prey.lane
           ? [Math.round(mouse.prey.lane.lo - area.x), Math.round(mouse.prey.lane.hi + hunt.mouseSize - area.x)]
           : null,
@@ -503,6 +587,118 @@ export class ClaudeSessions {
       win.showInactive();
       this.fieldShown = true;
     }
+  }
+
+  // --- small mice: subagents and started sessions ------------------------------------
+
+  /**
+   * Who started whom, among these sessions. Every session belongs to one root, named by a key:
+   * its own id when nothing started it, the id of the session at the top of the chain that did,
+   * or `app:<id>` when that one is a session of the Claude app the pet has not heard from itself.
+   */
+  private families(sessions: readonly Session[]): {
+    isChild(session: Session): boolean;
+    childrenOf(rootKey: string): Session[];
+    /** The Claude app's ids of parents the pet has not heard from itself. */
+    strangers: string[];
+  } {
+    const byAppId = new Map(sessions.filter((session) => session.appId !== '').map((session) => [session.appId, session]));
+    const rootKey = (session: Session): string => {
+      let top = session;
+      // A few steps at most: a chain that long (or a loop in bad data) ends here.
+      for (let step = 0; step < 6; step++) {
+        const startedBy = this.startedBy.get(top.id);
+        if (startedBy === undefined) break;
+        const parent = byAppId.get(startedBy);
+        if (parent === undefined) return `app:${startedBy}`;
+        if (parent === session) break;
+        top = parent;
+      }
+      return top.id;
+    };
+    const keys = new Map(sessions.map((session) => [session.id, rootKey(session)]));
+    return {
+      isChild: (session) => keys.get(session.id) !== session.id,
+      childrenOf: (key) => sessions.filter((session) => session.id !== key && keys.get(session.id) === key),
+      strangers: [...new Set([...keys.values()].filter((key) => key.startsWith('app:')))].map((key) => key.slice(4)),
+    };
+  }
+
+  /** Reads from the Claude app's records which of the known sessions was started by which. */
+  private async readLinks(): Promise<void> {
+    if (this.readingLinks) return;
+    this.readingLinks = true;
+    try {
+      const sessions = this.store.list();
+      this.linkedCount = sessions.length;
+      const inApp = sessions.filter((session) => session.appId !== '');
+      await this.links.refresh(inApp.map((session) => session.appId), Date.now());
+      const startedBy = new Map<string, string>();
+      for (const session of inApp) {
+        const parent = this.links.parentOf(session.appId);
+        if (parent !== '') startedBy.set(session.id, parent);
+      }
+      const changed = startedBy.size !== this.startedBy.size || [...startedBy].some(([id, parent]) => this.startedBy.get(id) !== parent);
+      this.startedBy = startedBy;
+      if (changed) this.host.onChange();
+    } finally {
+      this.readingLinks = false;
+    }
+  }
+
+  /** Notes where a mouse is, so its small mice can walk the way it went. */
+  private remember(mouse: Mouse): void {
+    const { trail } = mouse;
+    const x = mouse.prey.x;
+    const last = trail[0];
+    if (last !== undefined && Math.abs(x - last) < 1) return;
+    trail.unshift(x);
+    // No more of the way than the last small mouse needs.
+    const { mouseSize } = this.host.pack.config.hunt;
+    const need = mouseSize * (KID_FIRST + MAX_KIDS * KID_SCALE * KID_STEP) + 20;
+    let length = 0;
+    for (let i = 1; i < trail.length; i++) {
+      length += Math.abs((trail[i - 1] ?? 0) - (trail[i] ?? 0));
+      if (length > need) {
+        trail.length = i + 1;
+        break;
+      }
+    }
+  }
+
+  /**
+   * Where a mouse's small mice are: each on the big one's own way, a fixed stretch behind the one
+   * before it, so they follow it round every turn like a string of ducklings.
+   */
+  private kidsBehind(mouse: Mouse, areaX: number): FieldKid[] {
+    if (mouse.kids.length === 0) return [];
+    const { mouseSize } = this.host.pack.config.hunt;
+    const kidSize = Math.round(mouseSize * KID_SCALE);
+    const { trail } = mouse;
+    return mouse.kids.map((kid, i): FieldKid => {
+      const behind = mouseSize * KID_FIRST + i * kidSize * KID_STEP;
+      // Until the big mouse has gone that far, the small one waits where the way begins.
+      let x = trail[trail.length - 1] ?? mouse.prey.x;
+      let heading = 0;
+      let walked = 0;
+      for (let j = 1; j < trail.length; j++) {
+        const from = trail[j - 1] ?? 0;
+        const to = trail[j] ?? 0;
+        const step = Math.abs(from - to);
+        if (walked + step >= behind) {
+          x = from + (to - from) * ((behind - walked) / (step || 1));
+          heading = Math.sign(from - to);
+          break;
+        }
+        walked += step;
+      }
+      return {
+        // Centred on where the big mouse stood, standing on the same floor.
+        x: Math.round((x + (mouseSize - kidSize) / 2 - areaX) * 2) / 2,
+        flip: heading === 0 ? mouse.prey.facing === -1 : heading < 0,
+        waiting: kid.waiting,
+      };
+    });
   }
 
   /**

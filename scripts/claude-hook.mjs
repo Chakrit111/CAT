@@ -6,8 +6,9 @@
 //
 // What it passes on is the session's id and name, the event's name, the working directory, the
 // kind of notification, the name of the tool in use (not what it was given or returned), the
-// Claude desktop app's id for the session and the opening of Claude's final answer, for the pet's
-// bubble. It goes to the pet on this machine only
+// Claude desktop app's id for the session, the id of the subagent a report comes from, how many
+// subagents are still at work when a turn ends, and the opening of Claude's final answer, for the
+// pet's bubble. It goes to the pet on this machine only
 // (127.0.0.1). The prompt and everything else in the report never leave this process.
 //
 //   node scripts/claude-hook.mjs [port]      (the report arrives on stdin)
@@ -15,7 +16,7 @@ import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import http from 'node:http';
 
 const port = Number(process.env.PET_CLAUDE_PORT) || Number(process.argv[2]) || 47625;
-const KEEP = ['session_id', 'hook_event_name', 'cwd', 'notification_type', 'session_title', 'tool_name', 'last_assistant_message', 'app_session_id'];
+const KEEP = ['session_id', 'hook_event_name', 'cwd', 'notification_type', 'session_title', 'tool_name', 'last_assistant_message', 'app_session_id', 'agent_id', 'background_agents'];
 /** The pet shows one line of the answer: the opening is all it is sent. */
 const ANSWER_OPENING = 600;
 
@@ -87,7 +88,11 @@ process.stdin.on('end', () => {
   if (typeof report.last_assistant_message === 'string') {
     report.last_assistant_message = report.last_assistant_message.trimStart().slice(0, ANSWER_OPENING);
   }
-  const body = JSON.stringify(Object.fromEntries(KEEP.filter((key) => typeof report[key] === 'string').map((key) => [key, report[key]])));
+  // How many subagents are still at work in the background when a turn ends: the count only.
+  if (Array.isArray(report.background_tasks)) {
+    report.background_agents = report.background_tasks.filter((task) => task?.type === 'subagent' && !/^(completed|failed|cancelled|killed|stopped)$/.test(task?.status ?? '')).length;
+  }
+  const body = JSON.stringify(Object.fromEntries(KEEP.filter((key) => typeof report[key] === 'string' || typeof report[key] === 'number').map((key) => [key, report[key]])));
   const request = http.request(
     {
       host: '127.0.0.1',

@@ -100,6 +100,15 @@ export interface BubbleMessage {
 /** What a session at work is busy with (see Activity in src/main/sessions.ts). */
 export type MouseActivity = 'none' | 'reading' | 'editing' | 'running' | 'web' | 'agent' | 'tool';
 
+/** A small mouse that follows a session's mouse: one of its subagents, or a session it started. */
+export interface FieldKid {
+  /** Left edge of the small mouse, px from the strip's left edge. */
+  x: number;
+  flip: boolean;
+  /** It is a session that waits for the user: it is marked. */
+  waiting: boolean;
+}
+
 /** One session's mouse on the strip along the floor. */
 export interface FieldMouse {
   /** Left edge of the mouse, px from the strip's left edge. */
@@ -114,6 +123,8 @@ export interface FieldMouse {
   activity: MouseActivity;
   /** The session waits for the user: the label stands out. */
   waiting: boolean;
+  /** The small mice behind it, nearest first. */
+  kids: FieldKid[];
   /**
    * The stretch of floor that is this mouse's own, [left, right] px from the strip's left edge: its
    * label stays inside it. null = it is leaving and has none.
@@ -124,6 +135,8 @@ export interface FieldMouse {
 export interface FieldMessage {
   /** Edge length of a mouse in DIP. */
   size: number;
+  /** Edge length of a small mouse in DIP. */
+  kidSize: number;
   /** Room above the mice for their labels, DIP. */
   labelHeight: number;
   mice: FieldMouse[];

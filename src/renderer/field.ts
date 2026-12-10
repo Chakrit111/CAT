@@ -40,7 +40,7 @@ function start(): void {
   const ctx = canvas?.getContext('2d');
   if (!canvas || !ctx) throw new Error('Canvas 2D context unavailable');
 
-  let field: FieldMessage = { size: MOUSE_UNITS, labelHeight: 0, mice: [] };
+  let field: FieldMessage = { size: MOUSE_UNITS, kidSize: MOUSE_UNITS / 2, labelHeight: 0, mice: [] };
   window.overlay.onField((msg) => {
     field = msg;
   });
@@ -141,6 +141,26 @@ function start(): void {
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, width, height);
+
+    // The small mice first: a big one that turns back walks in front of its own string.
+    const kidScale = (field.kidSize * dpr) / MOUSE_UNITS;
+    const kidTop = (field.labelHeight + field.size - field.kidSize) * dpr; // standing on the same floor
+    for (const mouse of field.mice) {
+      for (const kid of mouse.kids) {
+        const left = kid.x * dpr;
+        ctx.setTransform(kid.flip ? -kidScale : kidScale, 0, 0, kidScale, kid.flip ? left + field.kidSize * dpr : left, kidTop);
+        drawMouse(ctx, now, mouse.moving);
+        if (!kid.waiting) continue;
+        // A started session that waits for the user: an amber dot over it, pulsing like its label would.
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.globalAlpha = 0.75 + 0.25 * Math.sin(now / 280);
+        ctx.fillStyle = '#ffb020';
+        ctx.beginPath();
+        ctx.arc(kid.x + field.kidSize / 2, field.labelHeight + field.size - field.kidSize * 0.72, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    }
 
     const scale = (field.size * dpr) / MOUSE_UNITS;
     for (const mouse of field.mice) {
